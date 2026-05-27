@@ -151,8 +151,150 @@ corr_matrix["median_house_value"].sort_values(ascending=False)
 
 
 
+housing = strat_train_set.drop("median_house_value", axis=1)
+housing_labels = strat_train_set["median_house_value"].copy()
 
 
 # %%
+from sklearn.cluster  import KMeans
+from sklearn.metrics.pairwise import rbf_kernel
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer
+from sklearn.pipeline import make_pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.compose import make_column_selector
 
+
+class ClusterSimilarity(BaseEstimator, TransformerMixin):
+    def __init__(self, n_clusters=10,gamma=1.0, random_state=None):
+        self.n_clusters = n_clusters
+        self.gamma = gamma
+        self.random_state = random_state
+
+    def fit(self, X, y=None, sample_weight=None):
+        self.kmeans_=KMeans(self.n_clusters, random_state=self.random_state)
+        self.kmeans_.fit(X, sample_weight=sample_weight)
+        return self
+    
+
+    def transform(self,X):
+        return rbf_kernel(X, self.kmeans_.cluster_centers_, gamma=self.gamma)
+    
+    def get_feature_names_out(self, name=None):
+        return [f"Cluster {i} similarity" for i in range(self.n_clusters)]
+    
+def column_ratio(X):
+    return X[:,[0]] / X[:,[1]]
+
+def ratio_name(funtion_transformer, feature_name_in):
+    return ["ratio"]
+
+def ratio_pipeline():
+    return make_pipeline(SimpleImputer(strategy="median"),FunctionTransformer(column_ratio, feature_names_out=ratio_name),StandardScaler())
+
+log_pipeline = make_pipeline(SimpleImputer(strategy="median"),FunctionTransformer(np.log, feature_names_out="one-to-one"),StandardScaler())
+
+cluster_simil = ClusterSimilarity(n_clusters=10, gamma=1., random_state=42)
+
+default_num_pipeline = make_pipeline(SimpleImputer(strategy="median"),StandardScaler())
+
+cat_pipeline = make_pipeline(SimpleImputer(strategy="most_frequent"),OneHotEncoder(handle_unknown="ignore"))
+
+
+
+preprocessing = ColumnTransformer([
+    ("bedrooms", ratio_pipeline(), ["total_bedrooms","total_rooms"]),
+    ("rooms_per_house", ratio_pipeline(), ["total_rooms","households"]),
+    ("people_per_house", ratio_pipeline(), ["population","households"]),
+    ("log",log_pipeline,["total_bedrooms","total_rooms","population","households","median_income"]),
+    ("geo",cluster_simil, ["latitude","longitude"]),
+    ("cat",cat_pipeline,make_column_selector(dtype_include=object)),
+],
+remainder=default_num_pipeline)
+
+
+
+housing_prepared = preprocessing.fit_transform(housing)
+print(housing_prepared.shape)
+
+print(preprocessing.get_feature_names_out())
+# %%
+
+
+
+#  %%
+from sklearn.ensemble   import RandomForestRegressor
+from sklearn.model_selection import cross_val_score
+from sklearn.metrics import root_mean_squared_error
+
+
+
+forest_reg = make_pipeline(preprocessing, RandomForestRegressor(random_state=42))
+forest_reg.fit(housing, housing_labels)
+housing_predictions = forest_reg.predict(housing)
+
+
+
+forest_rmses = -cross_val_score(forest_reg, housing, housing_labels,scoring="neg_root_mean_squared_error", cv=10)
+print(pd.Series(forest_rmses).describe())
+
+
+lin_rmse = root_mean_squared_error(housing_labels, housing_predictions)
+print(lin_rmse)
+
+
+
+
+
+
+
+
+
+
+
+# %%
+from sklearn.model_selection import RandomizedSearchCV
+from scipy.stats import randint
+from sklearn.pipeline import Pipeline
+
+full_pipeline = Pipeline([("preprocessing", preprocessing), ("random_forest",RandomForestRegressor(random_state=42))])
+
+param_distrbs = {'preprocessing__geo_n_cluster':randint(low=3,high=50),'random_forest__max_features':randint(low=2,high=20)}
+
+rnd_search = RandomizedSearchCV(
+    full_pipeline,param_distributions=param_distrbs, n_iter=10, cv=3,scoring='neg_root_mean_squared_error',random_state=42
+)
+
+rnd_search.fit(housing, housing_labels)
+
+
+
+# %%
+final_model = rnd_search.best_estimator_
+feature_importances = final_model["random_forest"].feature_importances_
+feature_importances.round(2)
+
+sorted(zip(feature_importances,final_model["preprocessing"].get_feature_name_out()),reverse=True)
+
+
+
+# %%
+X_test = strat_test_set.drop("median_house_value", axis=1)
+y_test = strat_test_set["median_house"].copy()
+
+final_predictions = final_model.predict(X_test)
+
+final_rmse = root_mean_squared_error(y_test, final_predictions, squared=False)
+print(final_rmse)
+
+
+# %%
+from scipy import stats
+
+confidence = 0.95
+squared_error = (final_predictions - y_test) ** 2
+np.sqrt(stats.t.interval(confidence, len(squared_error) - 1,loc=squared_error.mean(),scale=stats.sem(squared_error)))
 
